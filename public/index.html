@@ -301,6 +301,9 @@
       font-weight: 700;
       border-radius: 3px;
       letter-spacing: 0.02em;
+      white-space: normal;
+      word-break: break-word;
+      line-height: 1.4;
     }
 
     .badge-pass {
@@ -490,6 +493,8 @@
     let sessionPassword = '';
     let uptimeSeconds = 0;
     let uptimeInterval = null;
+    let telemetryPollInterval = null;
+    let faultEventSource = null;
 
     // Real-Time Date & Time Clock in Header
     function updateClock() {
@@ -559,7 +564,8 @@
           sessionPassword = password;
           document.getElementById('lockScreen').style.display = 'none';
           document.getElementById('dashboardScreen').style.display = 'block';
-          await loadBoardInfo();
+          await loadBoardInfo(true);
+          startLiveStatusUpdates();
         } else {
           showAlert('loginAlert', 'loginAlertMsg', data.message || 'Invalid OEM Password! Access Denied.', 'error');
         }
@@ -571,32 +577,44 @@
       }
     }
 
+    // Render LED Test Status & Last Test Time
+    function applyLedTelemetry(data) {
+      const ledBadge = document.getElementById('ledStatusBadge');
+      const rawStatus = data.lastTestStatus || 'UNKNOWN';
+      const testStatus = rawStatus.toUpperCase();
+      const isOkText = testStatus.includes('PASS') || testStatus.includes('ALL OK') || /\b0\s*FAULT/i.test(testStatus);
+      const isFault = typeof data.hasFault === 'boolean'
+        ? data.hasFault
+        : (!isOkText && (/^[SO]-L\d+R\d+C\d+/i.test(testStatus) || testStatus.includes('FAULT') || testStatus.includes('FAIL') || testStatus.includes('ERROR')));
+
+      if (isFault) {
+        ledBadge.className = 'badge badge-fail';
+        ledBadge.textContent = rawStatus;
+      } else if (testStatus.includes('PASS') || testStatus.includes('OK')) {
+        ledBadge.className = 'badge badge-pass';
+        ledBadge.textContent = rawStatus;
+      } else {
+        ledBadge.className = 'badge badge-neutral';
+        ledBadge.textContent = rawStatus;
+      }
+
+      document.getElementById('lastTestTimeDisplay').textContent = data.lastTestTime || 'N/A';
+    }
+
     // Load Board Info
-    async function loadBoardInfo() {
+    async function loadBoardInfo(updateInputs = true) {
       try {
         const res = await fetch('/api/board-info');
         const data = await res.json();
 
         if (res.ok) {
-          document.getElementById('boardType').value = data.boardType || 'PDBD';
-          document.getElementById('platformNo').value = data.platformNo || '1';
-          document.getElementById('boardIp').value = data.boardIp || '';
-
-          // LED Test status badge
-          const ledBadge = document.getElementById('ledStatusBadge');
-          const testStatus = (data.lastTestStatus || '').toUpperCase();
-          if (testStatus.includes('PASS') || testStatus.includes('OK')) {
-            ledBadge.className = 'badge badge-pass';
-            ledBadge.textContent = data.lastTestStatus;
-          } else if (testStatus.includes('FAIL') || testStatus.includes('ERROR')) {
-            ledBadge.className = 'badge badge-fail';
-            ledBadge.textContent = data.lastTestStatus;
-          } else {
-            ledBadge.className = 'badge badge-neutral';
-            ledBadge.textContent = data.lastTestStatus || 'UNKNOWN';
+          if (updateInputs) {
+            document.getElementById('boardType').value = data.boardType || 'PDBD';
+            document.getElementById('platformNo').value = data.platformNo || '1';
+            document.getElementById('boardIp').value = data.boardIp || '';
           }
 
-          document.getElementById('lastTestTimeDisplay').textContent = data.lastTestTime || 'N/A';
+          applyLedTelemetry(data);
           document.getElementById('cdcSyncStatusDisplay').textContent = data.cdcSyncStatus || 'STANDALONE';
           document.getElementById('networkDetectedIpDisplay').textContent = data.networkDetectedIp || '127.0.0.1';
 
@@ -608,11 +626,45 @@
             uptimeSeconds++;
             document.getElementById('uptimeDisplay').textContent = formatUptime(uptimeSeconds);
           }, 1000);
-        } else {
+        } else if (updateInputs) {
           showAlert('dashAlert', 'dashAlertMsg', 'Failed to retrieve board telemetry.', 'error');
         }
       } catch (err) {
-        showAlert('dashAlert', 'dashAlertMsg', 'Telemetry communication error: ' + err.message, 'error');
+        if (updateInputs) {
+          showAlert('dashAlert', 'dashAlertMsg', 'Telemetry communication error: ' + err.message, 'error');
+        }
+      }
+    }
+
+    // Live updates for fault.json changes (SSE + background telemetry poll)
+    function startLiveStatusUpdates() {
+      stopLiveStatusUpdates();
+
+      if (typeof EventSource !== 'undefined') {
+        try {
+          faultEventSource = new EventSource('/api/fault-stream');
+          faultEventSource.onmessage = (event) => {
+            try {
+              const payload = JSON.parse(event.data);
+              applyLedTelemetry(payload);
+            } catch (e) { }
+          };
+        } catch (e) { }
+      }
+
+      telemetryPollInterval = setInterval(() => {
+        loadBoardInfo(false);
+      }, 3000);
+    }
+
+    function stopLiveStatusUpdates() {
+      if (faultEventSource) {
+        faultEventSource.close();
+        faultEventSource = null;
+      }
+      if (telemetryPollInterval) {
+        clearInterval(telemetryPollInterval);
+        telemetryPollInterval = null;
       }
     }
 
@@ -680,6 +732,7 @@
     // Logout
     function handleLogout() {
       sessionPassword = '';
+      stopLiveStatusUpdates();
       if (uptimeInterval) clearInterval(uptimeInterval);
       document.getElementById('adminPassword').value = '';
       hideAlert('loginAlert');

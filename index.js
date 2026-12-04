@@ -12,6 +12,12 @@ const DATA_DIR = path.join(__dirname, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'board_config.json');
 const CDC_BASE_URL = process.env.CDC_URL || 'http://10.0.0.253:20000';
 const SYNC_INTERVAL_MS = 30 * 1000; // 30 seconds
+const FAULT_FILE_CANDIDATES = [
+  'D:\\vdc_trap_status\\fault.json',
+  'C:\\vdc_trap_status\\fault.json',
+  path.join(__dirname, 'vdc_trap_status', 'fault.json')
+];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /**
  * Find active network adapter interface name matching the specified IP address or subnet
@@ -148,6 +154,227 @@ function getLocalIpAddress() {
 let activeConfig = null;
 let lastSyncTimestamp = null;
 let lastSyncStatus = 'INITIALIZING';
+let lastKnownFaultState = null;
+const faultStreamClients = new Set();
+
+/**
+ * Resolve the path to fault.json written by the trap receiver/sender
+ */
+function resolveFaultFilePath() {
+  if (process.env.FAULT_FILE_PATH) {
+    return process.env.FAULT_FILE_PATH;
+  }
+  for (const candidate of FAULT_FILE_CANDIDATES) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    } catch (e) { }
+  }
+  return FAULT_FILE_CANDIDATES[0];
+}
+
+/**
+ * Format timestamp (ISO string or Date) as DD-MMM-YYYY HH:MM:SS in local time
+ */
+function formatTestTime(rawTime, fallbackDate = null) {
+  if (rawTime && typeof rawTime === 'string') {
+    const trimmed = rawTime.trim();
+    if (!trimmed) {
+      return fallbackDate ? formatDateObj(fallbackDate) : 'N/A';
+    }
+    const parsedDate = new Date(trimmed);
+    if (!isNaN(parsedDate.getTime())) {
+      return formatDateObj(parsedDate);
+    }
+    return trimmed;
+  }
+  if (rawTime instanceof Date && !isNaN(rawTime.getTime())) {
+    return formatDateObj(rawTime);
+  }
+  if (fallbackDate instanceof Date && !isNaN(fallbackDate.getTime())) {
+    return formatDateObj(fallbackDate);
+  }
+  return 'N/A';
+}
+
+function formatDateObj(date) {
+  const day = String(date.getDate()).padStart(2, '0');
+  const month = MONTH_NAMES[date.getMonth()];
+  const year = date.getFullYear();
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  const seconds = String(date.getSeconds()).padStart(2, '0');
+  return `${day}-${month}-${year} ${hours}:${minutes}:${seconds}`;
+}
+
+/**
+ * Extract normalized fault code (e.g. S-L1R10C15) from a fault object
+ */
+function extractFaultCode(faultObj) {
+  if (!faultObj || typeof faultObj !== 'object') return null;
+  if (typeof faultObj.code === 'string' && faultObj.code.trim()) {
+    return faultObj.code.trim();
+  }
+  if (faultObj.row !== undefined && faultObj.col !== undefined) {
+    const typeStr = String(faultObj.type || 'SHORT').toUpperCase();
+    const prefix = typeStr.startsWith('O') ? 'O' : 'S';
+    const line = faultObj.line !== undefined ? faultObj.line : 1;
+    return `${prefix}-L${line}R${faultObj.row}C${faultObj.col}`;
+  }
+  return null;
+}
+
+/**
+ * Parse fault.json object into display status, comma-separated fault codes, and formatted time
+ */
+function parseFaultJsonData(parsed, fileMtime = null) {
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const codes = [];
+  const seen = new Set();
+  const addCode = (code) => {
+    if (!code) return;
+    const cleaned = String(code).trim();
+    if (!cleaned || cleaned.toUpperCase() === 'ALL OK') return;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      codes.push(cleaned);
+    }
+  };
+
+  if (Array.isArray(parsed.faults) && parsed.faults.length > 0) {
+    for (const f of parsed.faults) {
+      addCode(extractFaultCode(f));
+    }
+  } else {
+    const combined = [
+      ...(Array.isArray(parsed.shortFaults) ? parsed.shortFaults : []),
+      ...(Array.isArray(parsed.openFaults) ? parsed.openFaults : [])
+    ];
+    for (const f of combined) {
+      addCode(extractFaultCode(f));
+    }
+  }
+
+  if (codes.length === 0 && typeof parsed.hsr === 'string') {
+    const hsrParts = parsed.hsr.split(/[#,\n]+/).map(p => p.trim()).filter(Boolean);
+    for (const part of hsrParts) {
+      addCode(part);
+    }
+  }
+
+  const statusUpper = typeof parsed.status === 'string' ? parsed.status.trim().toUpperCase() : '';
+  const okayLower = typeof parsed.okay === 'string' ? parsed.okay.trim().toLowerCase() : '';
+  const numericTotal = parsed.total !== undefined
+    ? Number(parsed.total)
+    : (parsed.fault !== undefined ? Number(parsed.fault) : NaN);
+
+  let isHealthy = true;
+  if (codes.length > 0) {
+    isHealthy = false;
+  } else if (statusUpper === 'FAULT' || (!isNaN(numericTotal) && numericTotal > 0)) {
+    isHealthy = false;
+  } else if (statusUpper === 'HEALTHY' || statusUpper === 'OK' || okayLower === 'all okay' || numericTotal === 0) {
+    isHealthy = true;
+  }
+
+  let lastTestStatus = 'ALL OK (0 Fault)';
+  if (!isHealthy) {
+    lastTestStatus = codes.length > 0
+      ? codes.join(', ')
+      : (parsed.description || 'FAULT DETECTED');
+  }
+
+  const lastTestTime = formatTestTime(parsed.lastUpdated || parsed.timestamp, fileMtime);
+
+  return {
+    available: true,
+    hasFault: !isHealthy,
+    lastTestStatus,
+    lastTestTime,
+    faultCodes: codes,
+    totalFaults: codes.length > 0 ? codes.length : (!isNaN(numericTotal) ? numericTotal : 0),
+    rawLastUpdated: parsed.lastUpdated || parsed.timestamp || null
+  };
+}
+
+/**
+ * Safely read and parse fault.json from disk without crashing on missing or mid-write files
+ */
+function readFaultStatusFromDisk() {
+  const filePath = resolveFaultFilePath();
+  try {
+    if (!fs.existsSync(filePath)) {
+      lastKnownFaultState = null;
+      return null;
+    }
+    const stat = fs.statSync(filePath);
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw || !raw.trim()) {
+      return lastKnownFaultState;
+    }
+    const parsed = JSON.parse(raw);
+    const result = parseFaultJsonData(parsed, stat.mtime);
+    if (result) {
+      lastKnownFaultState = result;
+    }
+    return result;
+  } catch (err) {
+    console.warn(`[Fault Monitor] Unable to read/parse ${filePath}: ${err.message}`);
+    return lastKnownFaultState;
+  }
+}
+
+function getEffectiveLedStatus() {
+  const faultState = readFaultStatusFromDisk();
+  if (faultState) {
+    return {
+      lastTestStatus: faultState.lastTestStatus,
+      lastTestTime: faultState.lastTestTime,
+      hasFault: faultState.hasFault,
+      faultSource: 'fault.json'
+    };
+  }
+  const fallbackStatus = (activeConfig && activeConfig.lastTestStatus) || 'PASSED (All LEDs OK)';
+  const fallbackTime = (activeConfig && activeConfig.lastTestTime) || 'N/A';
+  const upper = fallbackStatus.toUpperCase();
+  const isOkText = upper.includes('PASS') || upper.includes('ALL OK') || /\b0\s*FAULT/i.test(upper);
+  const hasFault = !isOkText && (!upper.includes('OK') || upper.includes('FAULT') || upper.includes('FAIL') || upper.includes('ERROR'));
+  return {
+    lastTestStatus: fallbackStatus,
+    lastTestTime: fallbackTime,
+    hasFault,
+    faultSource: 'config'
+  };
+}
+
+let lastBroadcastPayload = '';
+function broadcastFaultUpdate() {
+  if (faultStreamClients.size === 0) return;
+  const payload = JSON.stringify(getEffectiveLedStatus());
+  if (payload === lastBroadcastPayload) return;
+  lastBroadcastPayload = payload;
+  for (const clientRes of faultStreamClients) {
+    try {
+      clientRes.write(`data: ${payload}\n\n`);
+    } catch (e) {
+      faultStreamClients.delete(clientRes);
+    }
+  }
+}
+
+// Watch fault.json for instant updates when new traps arrive
+try {
+  const watchTargets = process.env.FAULT_FILE_PATH
+    ? [process.env.FAULT_FILE_PATH]
+    : FAULT_FILE_CANDIDATES;
+  for (const target of watchTargets) {
+    fs.watchFile(target, { persistent: false, interval: 1000 }, () => {
+      broadcastFaultUpdate();
+    });
+  }
+} catch (e) { }
 
 /**
  * Generate default fallback board configuration
@@ -332,22 +559,58 @@ app.get('/api/board-info', (req, res) => {
     boardType = 'PDBD',
     platformNo = '1',
     boardIp = getLocalIpAddress(),
-    lastTestStatus = 'PASSED (All LEDs OK)',
-    lastTestTime = new Date().toISOString(),
     firmwareVersion = 'RDSO-SPN-TC-108-v2.4'
   } = activeConfig;
+
+  const ledTelemetry = getEffectiveLedStatus();
 
   res.json({
     boardType,
     platformNo,
     boardIp,
-    lastTestStatus,
-    lastTestTime,
+    lastTestStatus: ledTelemetry.lastTestStatus,
+    lastTestTime: ledTelemetry.lastTestTime,
+    hasFault: ledTelemetry.hasFault,
+    faultSource: ledTelemetry.faultSource,
     firmwareVersion,
     uptime: Math.floor(process.uptime()),
     cdcSyncStatus: lastSyncStatus,
     lastSyncTime: lastSyncTimestamp,
     networkDetectedIp: getLocalIpAddress()
+  });
+});
+
+/**
+ * GET /api/fault-stream
+ * Server-Sent Events stream for instant LED fault & test time updates from fault.json
+ */
+app.get('/api/fault-stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  faultStreamClients.add(res);
+  const initialPayload = JSON.stringify(getEffectiveLedStatus());
+  res.write(`data: ${initialPayload}\n\n`);
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keep-alive\n\n');
+    } catch (e) {
+      clearInterval(heartbeat);
+      faultStreamClients.delete(res);
+    }
+  }, 15000);
+  if (typeof heartbeat.unref === 'function') {
+    heartbeat.unref();
+  }
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    faultStreamClients.delete(res);
   });
 });
 
@@ -474,5 +737,9 @@ module.exports = {
   loadLocalConfig, 
   generateDefaultConfig, 
   findAdapterNameByIp, 
-  setWindowsStaticIp 
+  setWindowsStaticIp,
+  parseFaultJsonData,
+  readFaultStatusFromDisk,
+  getEffectiveLedStatus,
+  formatTestTime
 };
